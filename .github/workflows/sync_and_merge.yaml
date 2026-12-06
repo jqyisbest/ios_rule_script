@@ -6,7 +6,7 @@ on:
     paths:
       - '.github/workflows/sync_and_merge.yaml'
   schedule:
-    - cron: '0 20 * * *'  # 20:00 UTC daily; 04:00 Asia/Shanghai on the following day
+    - cron: '17 20 * * *'  # 20:17 UTC daily (04:17 Asia/Shanghai the next day)
 
 permissions:
   contents: write
