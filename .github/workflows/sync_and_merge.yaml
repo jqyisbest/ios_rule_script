@@ -24,13 +24,16 @@ defaults:
 
 jobs:
   sync-and-modify:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ env.PUBLICATION_BRANCH }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Configure Git
         run: |
@@ -54,13 +57,16 @@ jobs:
 
       - name: Modify Files
         run: |
+          # The framework publishes to a local candidate until both checks pass.
+          git clone --quiet --bare --shared . "${RUNNER_TEMP:?}/candidate.git"
           maintenance_timer=()
           if [ -x /usr/bin/time ]; then
             maintenance_timer=(/usr/bin/time -f 'Maintenance resources: peak_rss_kib=%M elapsed_seconds=%e')
           fi
           "${maintenance_timer[@]}" python rule_framework/main.py modifier_mission_config.yaml \
-            --publish --remote origin --branch "$PUBLICATION_BRANCH" \
-            --log-file modifier_logs.log 2>&1 | tee modifier_console.log
+            --publish --remote "$RUNNER_TEMP/candidate.git" --branch "$PUBLICATION_BRANCH" \
+            --commit-message "Maintain rules and scripts" \
+            --log-file modifier_logs.log > modifier_console.log 2>&1
 
       - name: Verify Complete Personal Maintenance
         run: |
@@ -68,28 +74,47 @@ jobs:
           import re
           from pathlib import Path
           from ruamel.yaml import YAML
-          config = YAML(typ='safe').load(Path('modifier_mission_config.yaml').read_text(encoding='utf-8'))
-          expected = len(config.get('missions', config.get('tasks', [])))
+          try:
+              config = YAML(typ='safe').load(Path('modifier_mission_config.yaml').read_text(encoding='utf-8'))
+              expected = len(config.get('missions', config.get('tasks', [])))
+          except Exception:
+              raise SystemExit('Invalid maintenance configuration.') from None
           if expected < 1:
               raise SystemExit('At least one personal maintenance Task required.')
           text = Path('modifier_logs.log').read_text(encoding='utf-8')
           summaries = re.findall(r'Task Results: success=(\d+), failed=(\d+), skipped=(\d+)', text)
           if not summaries or tuple(map(int, summaries[-1])) != (expected, 0, 0):
-              raise SystemExit(f'Complete maintenance required: expected {expected} successes; observed {summaries[-1:]}.')
+              raise SystemExit('Incomplete maintenance. Publication blocked.')
           if 'Storage Result: status=success' not in text:
               raise SystemExit('Successful managed save required.')
           publications = re.findall(r'Git Publication: status=(\w+).*?push=(\w+)', text)
           if not publications or publications[-1] != ('success', 'succeeded'):
               raise SystemExit('Successful Git publication required.')
-          print(f'Verified {expected} successful Tasks, managed save and Git push.')
+          print(f'Verified {expected} successful tasks, managed save and local candidate.')
           PY
 
-      - name: Upload Framework Log
-        if: always()
+      - name: Check Publication Privacy
+        id: privacy
+        env:
+          CHECKOUT_SHA: ${{ steps.checkout.outputs.commit }}
+          PUBLICATION_BLOCKED_NAMES: ${{ secrets.PUBLICATION_BLOCKED_NAMES }}
+        run: python -I rule_framework/publication_privacy.py
+
+      - name: Publish Verified Commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_COMMIT: ${{ steps.privacy.outputs.commit }}
+        run: |
+          [[ "$VERIFIED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push --no-follow-tags origin "$VERIFIED_COMMIT:refs/heads/$PUBLICATION_BRANCH" \
+            > "$RUNNER_TEMP/publication.log" 2>&1
+          printf 'Maintenance, privacy checks and publication passed. Commit %s\n' \
+            "$VERIFIED_COMMIT" > "$RUNNER_TEMP/publication-summary.txt"
+
+      - name: Upload Publication Summary
         uses: actions/upload-artifact@v4
         with:
           name: rule-modifier-log-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            modifier_logs.log
-            modifier_console.log
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/publication-summary.txt
+          if-no-files-found: error
